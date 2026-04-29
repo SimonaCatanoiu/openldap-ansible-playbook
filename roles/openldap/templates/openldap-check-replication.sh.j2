@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -u
+
+LDAP_BASE_DN='{{ ldap_base_dn }}'
+DEFAULT_BIND_DN='{{ ldap_replication_bind_dn }}'
+DEFAULT_PROVIDER_URI='{{ ldap_replication_provider_uri | default("") }}'
+REPLICATION_ENABLED='{{ ldap_replication_enabled | bool | lower }}'
+REPLICATION_ROLE='{{ ldap_replication_role }}'
+TLS_METHOD='{{ ldap_tls_method }}'
+
+BIND_DN="${LDAP_BIND_DN:-$DEFAULT_BIND_DN}"
+BIND_PW="${LDAP_BIND_PASSWORD:-}"
+PROVIDER_URI="${LDAP_PROVIDER_URI:-$DEFAULT_PROVIDER_URI}"
+LOCAL_URI="${LDAP_LOCAL_URI:-ldap://127.0.0.1:389}"
+
+show_help() {
+  cat <<'EOF'
+Usage:
+  openldap-check-replication.sh [--bind-dn DN] [--provider-uri URI] [--base-dn DN] [--local-uri URI]
+
+Environment:
+  LDAP_BIND_DN          Bind DN used for checks (default: replication bind DN)
+  LDAP_BIND_PASSWORD    Bind password (if not set, script prompts)
+  LDAP_PROVIDER_URI     Provider URI override
+  LDAP_LOCAL_URI        Local URI override (default: ldap://127.0.0.1:389)
+
+Notes:
+  - Designed mainly for consumer nodes: compares local contextCSN with provider contextCSN.
+  - On provider nodes, script prints local contextCSN and exits 0.
+  - Exit code 2 means replication lag/mismatch detected.
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --bind-dn)
+      BIND_DN="$2"
+      shift 2
+      ;;
+    --provider-uri)
+      PROVIDER_URI="$2"
+      shift 2
+      ;;
+    --base-dn)
+      LDAP_BASE_DN="$2"
+      shift 2
+      ;;
+    --local-uri)
+      LOCAL_URI="$2"
+      shift 2
+      ;;
+    -h|--help)
+      show_help
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      show_help >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "$REPLICATION_ENABLED" != "true" ]]; then
+  echo "Replication is disabled on this node."
+  exit 0
+fi
+
+if [[ -z "$BIND_DN" ]]; then
+  echo "Bind DN is empty. Set LDAP_BIND_DN or pass --bind-dn." >&2
+  exit 1
+fi
+
+if [[ -z "$BIND_PW" ]]; then
+  read -r -s -p "LDAP bind password for $BIND_DN: " BIND_PW
+  echo
+fi
+
+starttls_opt=""
+if [[ "$TLS_METHOD" == "starttls" ]]; then
+  starttls_opt="-ZZ"
+fi
+
+run_search() {
+  local uri="$1"
+  local cmd=(ldapsearch -x -LLL -H "$uri" -D "$BIND_DN" -w "$BIND_PW" -b "$LDAP_BASE_DN" -s base contextCSN)
+  if [[ -n "$starttls_opt" && "$uri" == ldap://* ]]; then
+    cmd+=("$starttls_opt")
+  fi
+
+  "${cmd[@]}" 2>/dev/null | awk -F': ' '/^contextCSN: / {print $2}' | sort
+}
+
+local_csn="$(run_search "$LOCAL_URI")"
+if [[ -z "$local_csn" ]]; then
+  echo "ERROR: Unable to read local contextCSN from $LOCAL_URI" >&2
+  exit 1
+fi
+
+if [[ "$REPLICATION_ROLE" == "provider" ]]; then
+  echo "Node role is provider. Local contextCSN:"
+  echo "$local_csn"
+  echo "For drift checks, run this script on consumer nodes."
+  exit 0
+fi
+
+if [[ -z "$PROVIDER_URI" ]]; then
+  echo "ERROR: Provider URI is empty. Set ldap_replication_provider_uri or LDAP_PROVIDER_URI." >&2
+  exit 1
+fi
+
+provider_csn="$(run_search "$PROVIDER_URI")"
+if [[ -z "$provider_csn" ]]; then
+  echo "ERROR: Unable to read provider contextCSN from $PROVIDER_URI" >&2
+  exit 1
+fi
+
+if [[ "$local_csn" == "$provider_csn" ]]; then
+  echo "OK: Replication appears in sync."
+  echo "Provider URI: $PROVIDER_URI"
+  exit 0
+fi
+
+echo "WARNING: contextCSN mismatch detected."
+echo "Provider contextCSN:"
+echo "$provider_csn"
+echo "Local contextCSN:"
+echo "$local_csn"
+exit 2

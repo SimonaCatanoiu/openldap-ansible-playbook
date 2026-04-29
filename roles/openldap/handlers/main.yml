@@ -1,0 +1,10 @@
+---
+- name: Restart slapd
+  ansible.builtin.service:
+    name: slapd
+    state: restarted
+
+- name: Restart rsyslog
+  ansible.builtin.service:
+    name: rsyslog
+    state: restarted

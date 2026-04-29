@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BACKUP_DIR="{{ ldap_backup_dir }}"
+RETENTION_DAYS="{{ ldap_backup_retention_days }}"
+TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+OUTFILE="${BACKUP_DIR}/slapcat-${TIMESTAMP}.ldif.gz"
+
+mkdir -p "${BACKUP_DIR}"
+
+# Export full LDAP database in compressed LDIF format.
+slapcat | gzip -9 > "${OUTFILE}"
+
+# Remove old backups beyond retention policy.
+find "${BACKUP_DIR}" -type f -name 'slapcat-*.ldif.gz' -mtime +"${RETENTION_DAYS}" -delete

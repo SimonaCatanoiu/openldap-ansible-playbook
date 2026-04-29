@@ -1,0 +1,18 @@
+dn: cn=config
+changetype: modify
+
+# Disable anonymous bind attempts.
+replace: olcDisallows
+olcDisallows: bind_anon
+-
+
+# Require authentication before most operations.
+replace: olcRequires
+olcRequires: authc
+
+# Enforce transport security strength when StartTLS is selected.
+{% if ldap_tls_method == 'starttls' %}
+-
+replace: olcSecurity
+olcSecurity: tls=128
+{% endif %}

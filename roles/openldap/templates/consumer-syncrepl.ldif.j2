@@ -1,0 +1,4 @@
+dn: {{ ldap_mdb_database_dn }}
+changetype: modify
+replace: olcSyncrepl
+olcSyncrepl: rid={{ ldap_replication_rid }} provider={{ ldap_replication_provider_uri }} bindmethod=simple binddn="{{ ldap_replication_bind_dn }}" credentials="{{ ldap_replication_bind_password | replace('\\', '\\\\') | replace('"', '\\"') }}" searchbase="{{ ldap_replication_searchbase }}" type=refreshAndPersist retry="{{ ldap_replication_retry }}"{% if ldap_replication_starttls %} starttls=critical{% endif %}

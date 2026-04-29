@@ -1,0 +1,21 @@
+<IfModule mod_ssl.c>
+<VirtualHost *:443>
+    ServerName {{ ldap_webui_server_name | default(inventory_hostname) }}
+
+    SSLEngine on
+    SSLCertificateFile {{ ldap_webui_tls_cert_file | default('/etc/ssl/certs/apache-selfsigned.crt') }}
+    SSLCertificateKeyFile {{ ldap_webui_tls_key_file | default('/etc/ssl/private/apache-selfsigned.key') }}
+
+    Alias {{ ldap_webui_path }} /usr/share/ldap-account-manager
+    <Directory /usr/share/ldap-account-manager>
+        Options FollowSymLinks
+        AllowOverride None
+        <RequireAny>
+{% for cidr in ldap_webui_allowed_cidrs %}
+            Require ip {{ cidr }}
+{% endfor %}
+            Require ip 127.0.0.1
+        </RequireAny>
+    </Directory>
+</VirtualHost>
+</IfModule>

@@ -1,0 +1,136 @@
+---
+- name: Ensure remote self-signed TLS working directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0700'
+  loop:
+    - "{{ ldap_tls_selfsigned_workdir }}"
+    - "{{ ldap_tls_selfsigned_workdir }}/ca"
+
+- name: Generate shared LDAP CA private key
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - genrsa
+      - -out
+      - "{{ ldap_tls_selfsigned_workdir }}/ca/ca.key"
+      - "{{ ldap_tls_selfsigned_key_bits | string }}"
+  args:
+    creates: "{{ ldap_tls_selfsigned_workdir }}/ca/ca.key"
+  run_once: true
+  throttle: 1
+
+- name: Generate shared LDAP CA certificate
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - req
+      - -x509
+      - -new
+      - -nodes
+      - -key
+      - "{{ ldap_tls_selfsigned_workdir }}/ca/ca.key"
+      - -sha256
+      - -days
+      - "{{ ldap_tls_selfsigned_ca_days | string }}"
+      - -out
+      - "{{ ldap_tls_selfsigned_workdir }}/ca/ca-chain.crt"
+      - -subj
+      - "/CN={{ ldap_tls_selfsigned_ca_common_name }}"
+  args:
+    creates: "{{ ldap_tls_selfsigned_workdir }}/ca/ca-chain.crt"
+  run_once: true
+  throttle: 1
+
+- name: Fetch shared CA key from first host to control node
+  ansible.builtin.fetch:
+    src: "{{ ldap_tls_selfsigned_workdir }}/ca/ca.key"
+    dest: "/tmp/openldap-tls-ca.key"
+    flat: true
+  run_once: true
+
+- name: Fetch shared CA certificate from first host to control node
+  ansible.builtin.fetch:
+    src: "{{ ldap_tls_selfsigned_workdir }}/ca/ca-chain.crt"
+    dest: "/tmp/openldap-tls-ca-chain.crt"
+    flat: true
+  run_once: true
+
+- name: Distribute shared CA key to all LDAP hosts
+  ansible.builtin.copy:
+    src: "/tmp/openldap-tls-ca.key"
+    dest: "{{ ldap_tls_selfsigned_workdir }}/ca/ca.key"
+    owner: root
+    group: root
+    mode: '0600'
+
+- name: Distribute shared CA certificate to all LDAP hosts
+  ansible.builtin.copy:
+    src: "/tmp/openldap-tls-ca-chain.crt"
+    dest: "{{ ldap_tls_selfsigned_workdir }}/ca/ca-chain.crt"
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Generate per-host LDAP private key
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - genrsa
+      - -out
+      - "{{ ldap_tls_selfsigned_workdir }}/ldap.key"
+      - "{{ ldap_tls_selfsigned_key_bits | string }}"
+  args:
+    creates: "{{ ldap_tls_selfsigned_workdir }}/ldap.key"
+
+- name: Render OpenSSL extensions for LDAP host certificate
+  ansible.builtin.template:
+    src: openssl-server-ext.cnf.j2
+    dest: "{{ ldap_tls_selfsigned_workdir }}/openssl-server-ext.cnf"
+    mode: '0600'
+
+- name: Generate per-host LDAP CSR
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - req
+      - -new
+      - -key
+      - "{{ ldap_tls_selfsigned_workdir }}/ldap.key"
+      - -out
+      - "{{ ldap_tls_selfsigned_workdir }}/ldap.csr"
+      - -subj
+      - "/CN={{ ldap_tls_server_common_name }}"
+  args:
+    creates: "{{ ldap_tls_selfsigned_workdir }}/ldap.csr"
+
+- name: Generate per-host LDAP certificate signed by shared CA
+  ansible.builtin.command:
+    argv:
+      - openssl
+      - x509
+      - -req
+      - -in
+      - "{{ ldap_tls_selfsigned_workdir }}/ldap.csr"
+      - -CA
+      - "{{ ldap_tls_selfsigned_workdir }}/ca/ca-chain.crt"
+      - -CAkey
+      - "{{ ldap_tls_selfsigned_workdir }}/ca/ca.key"
+      - -CAcreateserial
+      - -out
+      - "{{ ldap_tls_selfsigned_workdir }}/ldap.crt"
+      - -days
+      - "{{ ldap_tls_selfsigned_server_days | string }}"
+      - -sha256
+      - -extfile
+      - "{{ ldap_tls_selfsigned_workdir }}/openssl-server-ext.cnf"
+  args:
+    creates: "{{ ldap_tls_selfsigned_workdir }}/ldap.crt"
+  throttle: 1
+
+- name: Set effective TLS material sources from generated self-signed files
+  ansible.builtin.set_fact:
+    ldap_tls_effective_cert_src: "{{ ldap_tls_selfsigned_workdir }}/ldap.crt"
+    ldap_tls_effective_key_src: "{{ ldap_tls_selfsigned_workdir }}/ldap.key"
+    ldap_tls_effective_ca_src: "{{ ldap_tls_selfsigned_workdir }}/ca/ca-chain.crt"

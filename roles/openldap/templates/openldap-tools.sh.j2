@@ -1,0 +1,38 @@
+# Ansible managed: OpenLDAP operational helpers
+
+export LDAP_BASE_DN='{{ ldap_base_dn }}'
+export LDAP_ADMIN_DN='{{ ldap_admin_dn }}'
+export LDAP_LOCAL_URI='ldap://127.0.0.1:389'
+export LDAP_PROVIDER_URI='{{ ldap_replication_provider_uri | default("") }}'
+
+# Local searches with admin bind (password is prompted securely via -W).
+alias ldap-search-local='ldapsearch -x -LLL -H "$LDAP_LOCAL_URI" -D "$LDAP_ADMIN_DN" -W -b "$LDAP_BASE_DN"'
+alias ldap-whoami-local='ldapwhoami -x -H "$LDAP_LOCAL_URI" -D "$LDAP_ADMIN_DN" -W'
+alias ldap-add-local='ldapadd -x -H "$LDAP_LOCAL_URI" -D "$LDAP_ADMIN_DN" -W'
+alias ldap-modify-local='ldapmodify -x -H "$LDAP_LOCAL_URI" -D "$LDAP_ADMIN_DN" -W'
+alias ldap-delete-local='ldapdelete -x -H "$LDAP_LOCAL_URI" -D "$LDAP_ADMIN_DN" -W'
+
+# cn=config operations using local peer credentials.
+alias ldap-cfg-search='ldapsearch -Q -LLL -Y EXTERNAL -H ldapi:/// -b cn=config'
+alias ldap-cfg-modify='ldapmodify -Q -Y EXTERNAL -H ldapi:///'
+
+# Frequent production operations.
+alias ldap-log-tail='journalctl -u slapd -n 200 --no-pager'
+alias ldap-listeners='ss -ltnp | egrep "(389|636)"'
+alias ldap-repl-check='{{ ldap_replication_check_script_path }}'
+
+ldap-help() {
+  cat <<'EOF'
+OpenLDAP helper commands:
+  ldap-search-local <ldapsearch args>
+  ldap-whoami-local
+  ldap-add-local -f /path/to/file.ldif
+  ldap-modify-local -f /path/to/file.ldif
+  ldap-delete-local "uid=user,ou=people,$LDAP_BASE_DN"
+  ldap-cfg-search '(objectClass=*)' dn
+  ldap-cfg-modify -f /path/to/config.ldif
+  ldap-log-tail
+  ldap-listeners
+  ldap-repl-check --help
+EOF
+}

@@ -1,0 +1,173 @@
+---
+- name: Configure slapd to listen with LDAPS (port 636)
+  ansible.builtin.lineinfile:
+    path: /etc/default/slapd
+    regexp: '^SLAPD_SERVICES='
+    line: 'SLAPD_SERVICES="ldaps:/// ldapi:///"'
+  when: ldap_tls_method == 'ldaps'
+  notify: Restart slapd
+
+- name: Configure slapd to listen with StartTLS or plain LDAP (port 389)
+  ansible.builtin.lineinfile:
+    path: /etc/default/slapd
+    regexp: '^SLAPD_SERVICES='
+    line: 'SLAPD_SERVICES="ldap:/// ldapi:///"'
+  when: ldap_tls_method in ['starttls', 'none']
+  notify: Restart slapd
+
+- name: Set effective TLS material sources from provided files
+  ansible.builtin.set_fact:
+    ldap_tls_effective_cert_src: "{{ ldap_tls_cert_src }}"
+    ldap_tls_effective_key_src: "{{ ldap_tls_key_src }}"
+    ldap_tls_effective_ca_src: "{{ ldap_tls_ca_src }}"
+  when:
+    - ldap_enable_tls
+    - ldap_tls_materials_source == 'provided'
+    - ldap_tls_deploy_materials
+
+- name: Include self-signed TLS generation tasks
+  ansible.builtin.include_tasks: tls-selfsigned.yml
+  when:
+    - ldap_enable_tls
+    - ldap_tls_materials_source == 'selfsigned'
+
+- name: Ensure TLS certificate directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - path: "{{ ldap_tls_cert_file | dirname }}"
+      group: root
+      mode: '0755'
+    - path: "{{ ldap_tls_key_file | dirname }}"
+      group: openldap
+      mode: '0750'
+  when:
+    - ldap_enable_tls
+    - ldap_tls_deploy_materials or ldap_tls_materials_source == 'selfsigned'
+
+- name: Deploy LDAP server certificate
+  ansible.builtin.copy:
+    src: "{{ ldap_tls_effective_cert_src }}"
+    dest: "{{ ldap_tls_cert_file }}"
+    owner: root
+    group: root
+    mode: '0644'
+    remote_src: "{{ ldap_tls_materials_source == 'selfsigned' }}"
+  when:
+    - ldap_enable_tls
+    - ldap_tls_deploy_materials or ldap_tls_materials_source == 'selfsigned'
+  notify: Restart slapd
+
+- name: Deploy LDAP server private key
+  ansible.builtin.copy:
+    src: "{{ ldap_tls_effective_key_src }}"
+    dest: "{{ ldap_tls_key_file }}"
+    owner: root
+    group: openldap
+    mode: '0640'
+    remote_src: "{{ ldap_tls_materials_source == 'selfsigned' }}"
+  when:
+    - ldap_enable_tls
+    - ldap_tls_deploy_materials or ldap_tls_materials_source == 'selfsigned'
+  notify: Restart slapd
+
+- name: Deploy LDAP CA chain
+  ansible.builtin.copy:
+    src: "{{ ldap_tls_effective_ca_src }}"
+    dest: "{{ ldap_tls_ca_file }}"
+    owner: root
+    group: root
+    mode: '0644'
+    remote_src: "{{ ldap_tls_materials_source == 'selfsigned' }}"
+  when:
+    - ldap_enable_tls
+    - ldap_tls_deploy_materials or ldap_tls_materials_source == 'selfsigned'
+  notify: Restart slapd
+
+- name: Install LDAP CA into local system trust store
+  ansible.builtin.copy:
+    src: "{{ ldap_tls_ca_file }}"
+    dest: /usr/local/share/ca-certificates/openldap-local-ca.crt
+    owner: root
+    group: root
+    mode: '0644'
+    remote_src: true
+  when: ldap_enable_tls
+
+- name: Update system CA trust store
+  ansible.builtin.command: update-ca-certificates
+  register: ldap_update_ca_certificates
+  changed_when: "'0 added, 0 removed' not in (ldap_update_ca_certificates.stdout | default(''))"
+  when: ldap_enable_tls
+
+- name: Configure ldap client CA trust path
+  ansible.builtin.lineinfile:
+    path: /etc/ldap/ldap.conf
+    regexp: '^TLS_CACERT\s+'
+    line: 'TLS_CACERT /etc/ssl/certs/ca-certificates.crt'
+    create: true
+  when: ldap_enable_tls
+
+- name: Configure ldap client certificate verification policy
+  ansible.builtin.lineinfile:
+    path: /etc/ldap/ldap.conf
+    regexp: '^TLS_REQCERT\s+'
+    line: 'TLS_REQCERT demand'
+    create: true
+  when: ldap_enable_tls
+
+- name: Render combined TLS config LDIF
+  ansible.builtin.template:
+    src: tls-config.ldif.j2
+    dest: /tmp/openldap-tls-config.ldif
+    owner: root
+    group: root
+    mode: '0600'
+  when: ldap_enable_tls
+
+- name: Apply combined TLS config via ldapi
+  ansible.builtin.command: ldapmodify -Y EXTERNAL -H ldapi:/// -f /tmp/openldap-tls-config.ldif
+  register: ldap_tls_update
+  changed_when: "'modifying entry' in ldap_tls_update.stdout or 'modifying entry' in ldap_tls_update.stderr"
+  failed_when: >-
+    ldap_tls_update.rc != 0 and not (
+      ldap_tls_update.rc == 80 and (
+        'modifying entry' in (ldap_tls_update.stdout | default('')) or
+        'modifying entry' in (ldap_tls_update.stderr | default(''))
+      )
+    )
+  when: ldap_enable_tls
+  notify: Restart slapd
+
+- name: Remove temporary TLS config LDIF
+  ansible.builtin.file:
+    path: /tmp/openldap-tls-config.ldif
+    state: absent
+  when: ldap_enable_tls
+
+- name: Restart slapd now when TLS files or config changed
+  ansible.builtin.meta: flush_handlers
+  when: ldap_enable_tls
+
+- name: Verify local StartTLS handshake
+  ansible.builtin.command: ldapsearch -x -ZZ -H ldap://127.0.0.1:389 -s base -b '' namingContexts
+  register: ldap_starttls_verify
+  changed_when: false
+  when:
+    - ldap_enable_tls
+    - ldap_tls_method == 'starttls'
+
+- name: Fail when local StartTLS handshake does not work
+  ansible.builtin.fail:
+    msg: >-
+      StartTLS verification failed on {{ inventory_hostname }}.
+      stdout: {{ ldap_starttls_verify.stdout | default('') }}
+      stderr: {{ ldap_starttls_verify.stderr | default('') }}
+  when:
+    - ldap_enable_tls
+    - ldap_tls_method == 'starttls'
+    - ldap_starttls_verify.rc != 0

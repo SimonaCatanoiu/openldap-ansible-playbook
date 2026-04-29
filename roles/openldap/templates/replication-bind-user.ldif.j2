@@ -1,0 +1,6 @@
+dn: {{ ldap_replication_bind_dn }}
+objectClass: simpleSecurityObject
+objectClass: organizationalRole
+cn: {{ ldap_replication_bind_dn.split(',')[0].split('=')[1] }}
+description: Replication bind user
+userPassword: {{ ldap_replication_bind_password_hash.stdout }}

@@ -1,0 +1,5 @@
+# Ansible managed: route slapd logs to a dedicated file
+if ($programname == 'slapd') then {
+  action(type="omfile" file="{{ ldap_log_file }}")
+  stop
+}

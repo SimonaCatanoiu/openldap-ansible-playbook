@@ -1,0 +1,162 @@
+---
+- name: Validate web UI TLS certificate source
+  ansible.builtin.assert:
+    that:
+      - ldap_webui_tls_cert_source | default('selfsigned') in ['selfsigned', 'provided']
+    fail_msg: >-
+      Invalid ldap_webui_tls_cert_source='{{ ldap_webui_tls_cert_source | default('selfsigned') }}'.
+      Supported values: selfsigned, provided.
+
+- name: Install LDAP Account Manager and Apache
+  ansible.builtin.apt:
+    name:
+      - ldap-account-manager
+      - apache2
+      - ssl-cert
+    state: present
+    update_cache: true
+    lock_timeout: 300
+  register: ldap_webui_apt_install
+  retries: 6
+  delay: 15
+  until: ldap_webui_apt_install is succeeded
+
+- name: Enable required Apache modules
+  ansible.builtin.command: "a2enmod {{ item }}"
+  register: apache_mod_enable
+  changed_when: "'already enabled' not in apache_mod_enable.stdout"
+  loop:
+    - ssl
+    - headers
+    - rewrite
+  notify: Restart apache
+
+- name: Ensure HTTPS certificate directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "/etc/ssl/private", mode: "0700" }
+    - { path: "/etc/ssl/certs", mode: "0755" }
+  when:
+    - ldap_webui_https_enabled | default(true)
+    - ldap_webui_tls_cert_source | default('selfsigned') == 'selfsigned'
+
+- name: Generate self-signed private key for LDAP Account Manager
+  ansible.builtin.command: >-
+    openssl req -x509 -nodes -days {{ ldap_webui_tls_selfsigned_days | default(365) }} -newkey rsa:{{ ldap_webui_tls_selfsigned_key_bits | default(4096) }}
+    -keyout {{ ldap_webui_tls_key_file | default('/etc/ssl/private/apache-selfsigned.key') }}
+    -out {{ ldap_webui_tls_cert_file | default('/etc/ssl/certs/apache-selfsigned.crt') }}
+    -subj /CN={{ ldap_webui_server_name | default(inventory_hostname) }}
+  args:
+    creates: "{{ ldap_webui_tls_cert_file | default('/etc/ssl/certs/apache-selfsigned.crt') }}"
+  when:
+    - ldap_webui_https_enabled | default(true)
+    - ldap_webui_tls_cert_source | default('selfsigned') == 'selfsigned'
+  notify: Restart apache
+
+- name: Check provided HTTPS certificate file for LDAP Account Manager
+  ansible.builtin.stat:
+    path: "{{ ldap_webui_tls_cert_file | default('/etc/ssl/certs/apache-selfsigned.crt') }}"
+  register: ldap_webui_provided_cert_stat
+  when:
+    - ldap_webui_https_enabled | default(true)
+    - ldap_webui_tls_cert_source | default('selfsigned') == 'provided'
+
+- name: Check provided HTTPS private key file for LDAP Account Manager
+  ansible.builtin.stat:
+    path: "{{ ldap_webui_tls_key_file | default('/etc/ssl/private/apache-selfsigned.key') }}"
+  register: ldap_webui_provided_key_stat
+  when:
+    - ldap_webui_https_enabled | default(true)
+    - ldap_webui_tls_cert_source | default('selfsigned') == 'provided'
+
+- name: Fail when provided HTTPS certificate files are missing
+  ansible.builtin.fail:
+    msg: >-
+      ldap_webui_tls_cert_source is 'provided' but certificate/key files are missing.
+      Expected cert={{ ldap_webui_tls_cert_file | default('/etc/ssl/certs/apache-selfsigned.crt') }}
+      key={{ ldap_webui_tls_key_file | default('/etc/ssl/private/apache-selfsigned.key') }}
+  when:
+    - ldap_webui_https_enabled | default(true)
+    - ldap_webui_tls_cert_source | default('selfsigned') == 'provided'
+    - not (ldap_webui_provided_cert_stat.stat.exists and ldap_webui_provided_key_stat.stat.exists)
+
+- name: Deploy Apache SSL vhost for LDAP Account Manager
+  ansible.builtin.template:
+    src: ldap-account-manager-ssl.conf.j2
+    dest: /etc/apache2/sites-available/ldap-account-manager-ssl.conf
+    owner: root
+    group: root
+    mode: '0644'
+  when: ldap_webui_https_enabled | default(true)
+  notify: Restart apache
+
+- name: Deploy Apache HTTP redirect for LDAP Account Manager
+  ansible.builtin.template:
+    src: ldap-account-manager-redirect.conf.j2
+    dest: /etc/apache2/sites-available/ldap-account-manager-redirect.conf
+    owner: root
+    group: root
+    mode: '0644'
+  when:
+    - ldap_webui_https_enabled | default(true)
+    - ldap_webui_https_redirect | default(true)
+  notify: Restart apache
+
+- name: Disable package default LDAP Account Manager conf when present
+  ansible.builtin.command: a2disconf ldap-account-manager
+  register: apache_lam_default_conf_disable
+  changed_when: "'already disabled' not in apache_lam_default_conf_disable.stdout"
+  failed_when: false
+  notify: Restart apache
+
+- name: Disable default Apache HTTP site when present
+  ansible.builtin.command: a2dissite 000-default
+  register: apache_default_http_site_disable
+  changed_when: "'already disabled' not in apache_default_http_site_disable.stdout"
+  failed_when: false
+  when:
+    - ldap_webui_https_enabled | default(true)
+    - ldap_webui_https_redirect | default(true)
+  notify: Restart apache
+
+- name: Disable default Apache SSL site when present
+  ansible.builtin.command: a2dissite default-ssl
+  register: apache_default_ssl_site_disable
+  changed_when: "'already disabled' not in apache_default_ssl_site_disable.stdout"
+  failed_when: false
+  when: ldap_webui_https_enabled | default(true)
+  notify: Restart apache
+
+- name: Disable legacy LDAP Account Manager HTTP redirect conf when present
+  ansible.builtin.command: a2disconf ldap-account-manager-redirect
+  register: apache_redirect_conf_disable
+  changed_when: "'already disabled' not in apache_redirect_conf_disable.stdout"
+  failed_when: false
+  notify: Restart apache
+
+- name: Enable LDAP Account Manager HTTP redirect site
+  ansible.builtin.command: a2ensite ldap-account-manager-redirect
+  register: apache_redirect_site_enable
+  changed_when: "'already enabled' not in apache_redirect_site_enable.stdout"
+  when:
+    - ldap_webui_https_enabled | default(true)
+    - ldap_webui_https_redirect | default(true)
+  notify: Restart apache
+
+- name: Enable LDAP Account Manager SSL site
+  ansible.builtin.command: a2ensite ldap-account-manager-ssl
+  register: apache_ssl_site_enable
+  changed_when: "'already enabled' not in apache_ssl_site_enable.stdout"
+  when: ldap_webui_https_enabled | default(true)
+  notify: Restart apache
+
+- name: Ensure apache service is enabled and started
+  ansible.builtin.service:
+    name: apache2
+    state: started
+    enabled: true

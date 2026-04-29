@@ -1,0 +1,16 @@
+---
+- name: Deploy LDAP operational shell profile
+  ansible.builtin.template:
+    src: openldap-tools.sh.j2
+    dest: "{{ ldap_ops_profile_path }}"
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Deploy replication check script
+  ansible.builtin.template:
+    src: openldap-check-replication.sh.j2
+    dest: "{{ ldap_replication_check_script_path }}"
+    owner: root
+    group: root
+    mode: '0750'

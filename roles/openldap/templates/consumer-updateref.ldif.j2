@@ -1,0 +1,4 @@
+dn: {{ ldap_mdb_database_dn }}
+changetype: modify
+replace: olcUpdateRef
+olcUpdateRef: {{ ldap_replication_provider_uri }}

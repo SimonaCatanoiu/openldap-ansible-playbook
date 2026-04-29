@@ -1,0 +1,124 @@
+---
+##### LDAP Domain #####
+ldap_domain: example.com
+ldap_organization: Example Corp
+
+# Use ansible-vault for passwords in production
+ldap_admin_password: "CHANGE_ME_STRONG_PASSWORD"
+ldap_debug: false
+
+##### Base DIT #####
+ldap_base_dn: "{{ ldap_domain.split('.') | map('regex_replace', '^(.*)$', 'dc=\\1') | join(',') }}"
+ldap_admin_dn: "cn=admin,{{ ldap_base_dn }}"
+
+##### Standard OUs #####
+ldap_default_ous:
+  - people
+  - groups
+
+##### Backup #####
+ldap_backup_enabled: true
+ldap_backup_dir: /var/backups/openldap
+ldap_backup_retention_days: 14
+ldap_backup_cron_minute: "17"
+ldap_backup_cron_hour: "2"
+
+##### Logging / Logrotate #####
+ldap_logging_to_file_enabled: true
+ldap_log_file: /var/log/slapd.log
+ldap_log_file_owner: syslog
+ldap_log_file_group: adm
+ldap_log_file_mode: "0640"
+
+ldap_logrotate_enabled: true
+ldap_logrotate_frequency: daily
+ldap_logrotate_rotate: 14
+ldap_logrotate_compress: true
+ldap_logrotate_delaycompress: true
+ldap_logrotate_missingok: true
+ldap_logrotate_notifempty: true
+
+##### OS Operational Tooling #####
+ldap_ops_tools_enabled: true
+ldap_ops_profile_path: /etc/profile.d/openldap-tools.sh
+ldap_replication_check_script_path: /usr/local/sbin/openldap-check-replication.sh
+
+##### Replication #####
+ldap_replication_enabled: false
+ldap_replication_role: standalone
+ldap_replication_provider_uri: "{% if ldap_tls_method == 'ldaps' %}ldaps://ldap01.testmydom.org:636{% else %}ldap://ldap01.testmydom.org:389{% endif %}"
+# Dedicated replication bind account
+ldap_replication_bind_dn: "cn=replicator,{{ ldap_base_dn }}"
+ldap_replication_bind_password: "CHANGE_ME_REPLICATION_PASSWORD"
+ldap_replication_searchbase: "{{ ldap_base_dn }}"
+ldap_replication_rid: "001"
+ldap_replication_retry: "5 5 300 +"
+ldap_replication_interval: "00:00:05:00"
+ldap_replication_starttls: "{{ ldap_tls_method == 'starttls' }}"
+# WARNING: replication without TLS transmits credentials in plaintext over the network
+
+##### Hardening / TLS #####
+# ldap_tls_method:
+#   - starttls: default, ldap://389 + StartTLS
+#   - ldaps: ldaps://636
+#   - none: no TLS, only for isolated dev/test networks
+ldap_tls_method: "starttls"
+
+# ldap_tls_materials_source:
+#   - provided: you provide cert/key/CA (copied by Ansible or already present on host)
+#   - selfsigned: Ansible generates a shared CA and per-host certificates
+ldap_tls_materials_source: selfsigned
+
+# Derived booleans. Usually leave them unchanged.
+ldap_enable_tls: "{{ ldap_tls_method != 'none' }}"
+ldap_require_strong_auth: "{{ ldap_tls_method != 'none' }}"
+
+# Only for materials_source=provided.
+# false = files are already present on the target hosts
+# true  = copy them from roles/openldap/files/
+ldap_tls_deploy_materials: false
+ldap_tls_cert_src: tls/ldap.crt
+ldap_tls_key_src: tls/ldap.key
+ldap_tls_ca_src: tls/ca-chain.crt
+
+# Target paths on LDAP hosts. Usually leave default values.
+ldap_tls_cert_file: /etc/ldap/ldap.crt
+ldap_tls_key_file: /etc/ldap/ldap.key
+ldap_tls_ca_file: /etc/ldap/ca-chain.crt
+
+# Advanced self-signed settings. Change only if ldap_tls_materials_source is selfsigned.
+ldap_tls_selfsigned_workdir: /etc/ldap/tls
+ldap_tls_selfsigned_ca_common_name: "OpenLDAP Local CA"
+ldap_tls_selfsigned_ca_days: 3650
+ldap_tls_selfsigned_server_days: 825
+ldap_tls_selfsigned_key_bits: 4096
+ldap_tls_server_common_name: "{{ inventory_hostname }}"
+ldap_tls_server_san_dns:
+  - "{{ inventory_hostname }}"
+ldap_tls_server_san_ips: >-
+  {{
+    ([ansible_host] if (ansible_host | default('') | regex_search('^\\d+\\.\\d+\\.\\d+\\.\\d+$')) else [])
+    + ['127.0.0.1']
+  }}
+
+
+##### Web UI #####
+ldap_webui_enabled: true
+ldap_webui_path: /lam
+ldap_webui_ldap_host: "{{ inventory_hostname }}"
+ldap_webui_ldap_port: "{{ 636 if ldap_tls_method == 'ldaps' else 389 }}"
+ldap_webui_use_starttls: "{{ ldap_tls_method == 'starttls' }}"
+ldap_webui_https_enabled: true
+ldap_webui_https_redirect: true
+ldap_webui_server_name: "{{ inventory_hostname }}"
+# ldap_webui_tls_cert_source:
+#   - selfsigned: generate cert/key on target host if missing
+#   - provided: use existing cert/key paths from ldap_webui_tls_cert_file and ldap_webui_tls_key_file
+ldap_webui_tls_cert_source: selfsigned
+ldap_webui_tls_cert_file: /etc/ssl/certs/apache-selfsigned.crt
+ldap_webui_tls_key_file: /etc/ssl/private/apache-selfsigned.key
+ldap_webui_tls_selfsigned_days: 365
+ldap_webui_tls_selfsigned_key_bits: 4096
+ldap_webui_allowed_cidrs:
+  - 10.10.0.0/16
+  - 198.19.255.0/24

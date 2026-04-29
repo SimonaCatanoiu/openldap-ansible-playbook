@@ -1,0 +1,13 @@
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth, clientAuth
+subjectAltName = @alt_names
+
+[alt_names]
+{% for dns_name in ldap_tls_server_san_dns | unique %}
+DNS.{{ loop.index }} = {{ dns_name }}
+{% endfor %}
+{% set dns_count = (ldap_tls_server_san_dns | unique | list | length) %}
+{% for ip_address in ldap_tls_server_san_ips %}
+IP.{{ dns_count + loop.index }} = {{ ip_address }}
+{% endfor %}

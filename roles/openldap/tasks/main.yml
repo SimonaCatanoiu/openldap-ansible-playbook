@@ -1,0 +1,492 @@
+---
+- name: Ensure required packages are installed
+  ansible.builtin.apt:
+    name:
+      - slapd
+      - ldap-utils
+      - ca-certificates
+      - openssl
+    state: present
+    update_cache: true
+    lock_timeout: 300
+  register: openldap_apt_install
+  retries: 6
+  delay: 15
+  until: openldap_apt_install is succeeded
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+
+- name: Ensure slapd service is enabled and started
+  ansible.builtin.service:
+    name: slapd
+    state: started
+    enabled: true
+
+- name: Create temporary LDAP admin password file
+  ansible.builtin.copy:
+    content: "{{ ldap_admin_password }}"
+    dest: /run/openldap-admin-password
+    owner: root
+    group: root
+    mode: '0600'
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Discover MDB database DN for configured suffix
+  ansible.builtin.command: >-
+    ldapsearch -LLL -Y EXTERNAL -H ldapi:/// -b cn=config
+    "(&(objectClass=olcMdbConfig)(olcSuffix={{ ldap_base_dn }}))" dn
+  register: ldap_mdb_db_search
+  changed_when: false
+  failed_when: false
+
+- name: Discover first MDB database DN as fallback
+  ansible.builtin.command: ldapsearch -LLL -Y EXTERNAL -H ldapi:/// -b cn=config '(objectClass=olcMdbConfig)' dn
+  register: ldap_mdb_db_fallback_search
+  changed_when: false
+  failed_when: false
+  when: "'dn:' not in (ldap_mdb_db_search.stdout | default(''))"
+
+- name: Set effective MDB database DN fact
+  ansible.builtin.set_fact:
+    ldap_mdb_database_dn: >-
+      {{
+        (
+          (ldap_mdb_db_search.stdout_lines | default([]))
+          + (ldap_mdb_db_fallback_search.stdout_lines | default([]))
+        )
+        | select('match', '^dn:\\s*')
+        | map('regex_replace', '^dn:\\s*', '')
+        | list
+        | first
+        | default('olcDatabase={1}mdb,cn=config', true)
+      }}
+
+- name: Include /etc/hosts management tasks
+  ansible.builtin.include_tasks: hosts.yml
+
+- name: Include TLS-related tasks
+  ansible.builtin.include_tasks: tls.yml
+
+- name: Generate hash for LDAP admin password
+  ansible.builtin.command: "slappasswd -s {{ ldap_admin_password }}"
+  register: ldap_admin_password_hash
+  changed_when: false
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Apply rootDN configuration in cn=config database
+  ansible.builtin.template:
+    src: rootdn-config.ldif.j2
+    dest: /tmp/openldap-rootdn-config.ldif
+    owner: root
+    group: root
+    mode: '0600'
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Update root configuration via ldapi
+  ansible.builtin.command: ldapmodify -Y EXTERNAL -H ldapi:/// -f /tmp/openldap-rootdn-config.ldif
+  register: ldap_rootconfig_update
+  changed_when: "'modifying entry' in ldap_rootconfig_update.stdout or 'modifying entry' in ldap_rootconfig_update.stderr"
+  failed_when: ldap_rootconfig_update.rc not in [0]
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Remove temporary root config ldif
+  ansible.builtin.file:
+    path: /tmp/openldap-rootdn-config.ldif
+    state: absent
+
+- name: Configure simple bind protection
+  ansible.builtin.template:
+    src: security.ldif.j2
+    dest: /tmp/openldap-security.ldif
+    owner: root
+    group: root
+    mode: '0600'
+  when: ldap_require_strong_auth
+
+- name: Apply security settings via ldapi
+  ansible.builtin.command: ldapmodify -Y EXTERNAL -H ldapi:/// -f /tmp/openldap-security.ldif
+  register: ldap_security_update
+  changed_when: "'modifying entry' in ldap_security_update.stdout or 'modifying entry' in ldap_security_update.stderr"
+  failed_when: ldap_security_update.rc not in [0]
+  when: ldap_require_strong_auth
+  notify: Restart slapd
+
+- name: Remove temporary security ldif
+  ansible.builtin.file:
+    path: /tmp/openldap-security.ldif
+    state: absent
+  when: ldap_require_strong_auth
+
+- name: Validate LDAP admin bind credentials
+  ansible.builtin.command: >-
+    ldapwhoami -x -H ldap://127.0.0.1 -D "{{ ldap_admin_dn }}" -y /run/openldap-admin-password
+  register: ldap_admin_bind_check
+  changed_when: false
+  failed_when: false
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+  when: ldap_replication_role != 'consumer'
+
+- name: Fail when LDAP admin credentials are invalid
+  ansible.builtin.fail:
+    msg: >-
+      LDAP admin bind failed for {{ ldap_admin_dn }} on {{ inventory_hostname }}.
+      Verify ldap_admin_password in inventory (avoid placeholder values) or align it with the existing slapd rootDN password.
+  when:
+    - ldap_replication_role != 'consumer'
+    - ldap_admin_bind_check.rc != 0
+
+- name: Check if base DN exists
+  ansible.builtin.command: >-
+    ldapsearch -x -H ldap://127.0.0.1 -D "{{ ldap_admin_dn }}" -y /run/openldap-admin-password
+    -b "{{ ldap_base_dn }}" -s base dn
+  register: ldap_base_search
+  changed_when: false
+  failed_when: false
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+  when: ldap_replication_role != 'consumer'
+
+- name: Render base DN entry when missing
+  ansible.builtin.template:
+    src: base.ldif.j2
+    dest: /tmp/openldap-base.ldif
+    owner: root
+    group: root
+    mode: '0600'
+  when:
+    - ldap_replication_role != 'consumer'
+    - ldap_base_search.rc != 0
+
+- name: Import base DN entry when missing
+  ansible.builtin.command: >-
+    ldapadd -x -H ldap://127.0.0.1 -D "{{ ldap_admin_dn }}" -y /run/openldap-admin-password
+    -f /tmp/openldap-base.ldif
+  when:
+    - ldap_replication_role != 'consumer'
+    - ldap_base_search.rc != 0
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Remove base DN temp file
+  ansible.builtin.file:
+    path: /tmp/openldap-base.ldif
+    state: absent
+  when:
+    - ldap_replication_role != 'consumer'
+    - ldap_base_search.rc != 0
+
+- name: Ensure default OUs exist
+  ansible.builtin.command: >-
+    ldapsearch -x -H ldap://127.0.0.1 -D "{{ ldap_admin_dn }}" -y /run/openldap-admin-password
+    -b "ou={{ item }},{{ ldap_base_dn }}" -s base dn
+  register: ldap_ou_search
+  changed_when: false
+  failed_when: false
+  loop: "{{ ldap_default_ous }}"
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+  when: ldap_replication_role != 'consumer'
+
+- name: Create missing default OUs
+  ansible.builtin.template:
+    src: ou.ldif.j2
+    dest: "/tmp/openldap-ou-{{ ou_result.item }}.ldif"
+    owner: root
+    group: root
+    mode: '0600'
+  vars:
+    ou_name: "{{ ou_result.item }}"
+  loop: "{{ ldap_ou_search.results }}"
+  loop_control:
+    loop_var: ou_result
+  when:
+    - ldap_replication_role != 'consumer'
+    - ou_result.rc != 0
+
+- name: Import OU entries
+  ansible.builtin.command: >-
+    ldapadd -x -H ldap://127.0.0.1 -D "{{ ldap_admin_dn }}" -y /run/openldap-admin-password
+    -f "/tmp/openldap-ou-{{ ou_result.item }}.ldif"
+  loop: "{{ ldap_ou_search.results }}"
+  loop_control:
+    loop_var: ou_result
+  when:
+    - ldap_replication_role != 'consumer'
+    - ou_result.rc != 0
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Remove OU temp files
+  ansible.builtin.file:
+    path: "/tmp/openldap-ou-{{ ou_result.item }}.ldif"
+    state: absent
+  loop: "{{ ldap_ou_search.results }}"
+  loop_control:
+    loop_var: ou_result
+  when:
+    - ldap_replication_role != 'consumer'
+    - ou_result.rc != 0
+
+- name: Check if module list DN exists
+  ansible.builtin.command: ldapsearch -LLL -Y EXTERNAL -H ldapi:/// -b cn=config '(objectClass=olcModuleList)' dn
+  register: ldap_module_list_search
+  changed_when: false
+  when: ldap_replication_enabled and ldap_replication_role == 'provider'
+
+- name: Set module list DN fact
+  ansible.builtin.set_fact:
+    ldap_module_list_dn: >-
+      {{
+        ldap_module_list_search.stdout
+        | regex_search('dn:\s*[^\n]+')
+        | default('dn: cn=module{0},cn=config', true)
+        | regex_replace('^dn:\s*', '')
+      }}
+  when: ldap_replication_enabled and ldap_replication_role == 'provider'
+
+- name: Check if syncprov module is loaded
+  ansible.builtin.command: ldapsearch -LLL -Y EXTERNAL -H ldapi:/// -b cn=config '(olcModuleLoad=*syncprov*)' dn
+  register: ldap_syncprov_module_search
+  changed_when: false
+  when: ldap_replication_enabled and ldap_replication_role == 'provider'
+
+- name: Render syncprov module LDIF
+  ansible.builtin.template:
+    src: syncprov-module.ldif.j2
+    dest: /tmp/openldap-syncprov-module.ldif
+    owner: root
+    group: root
+    mode: '0600'
+  when:
+    - ldap_replication_enabled
+    - ldap_replication_role == 'provider'
+    - "'dn:' not in (ldap_syncprov_module_search.stdout | default(''))"
+
+- name: Load syncprov module
+  ansible.builtin.command: ldapmodify -Y EXTERNAL -H ldapi:/// -f /tmp/openldap-syncprov-module.ldif
+  register: ldap_syncprov_module_apply
+  changed_when: >-
+    ldap_syncprov_module_apply.rc == 0 and (
+      'modifying entry' in (ldap_syncprov_module_apply.stdout | default('')) or
+      'modifying entry' in (ldap_syncprov_module_apply.stderr | default(''))
+    )
+  failed_when: >-
+    ldap_syncprov_module_apply.rc != 0 and not (
+      ldap_syncprov_module_apply.rc == 20 and (
+        'already exists' in (ldap_syncprov_module_apply.stdout | default('') | lower) or
+        'already exists' in (ldap_syncprov_module_apply.stderr | default('') | lower)
+      )
+    )
+  when:
+    - ldap_replication_enabled
+    - ldap_replication_role == 'provider'
+    - "'dn:' not in (ldap_syncprov_module_search.stdout | default(''))"
+  notify: Restart slapd
+
+- name: Remove syncprov module temp file
+  ansible.builtin.file:
+    path: /tmp/openldap-syncprov-module.ldif
+    state: absent
+  when:
+    - ldap_replication_enabled
+    - ldap_replication_role == 'provider'
+    - "'dn:' not in (ldap_syncprov_module_search.stdout | default(''))"
+
+- name: Check if syncprov overlay exists
+  ansible.builtin.command: ldapsearch -LLL -Y EXTERNAL -H ldapi:/// -b '{{ ldap_mdb_database_dn }}' '(olcOverlay=syncprov)' dn
+  register: ldap_syncprov_overlay_search
+  changed_when: false
+  failed_when: false
+  when: ldap_replication_enabled and ldap_replication_role == 'provider'
+
+- name: Render syncprov overlay LDIF
+  ansible.builtin.template:
+    src: syncprov-overlay.ldif.j2
+    dest: /tmp/openldap-syncprov-overlay.ldif
+    owner: root
+    group: root
+    mode: '0600'
+  when:
+    - ldap_replication_enabled
+    - ldap_replication_role == 'provider'
+    - "'dn:' not in (ldap_syncprov_overlay_search.stdout | default(''))"
+
+- name: Enable syncprov overlay
+  ansible.builtin.command: ldapadd -Y EXTERNAL -H ldapi:/// -f /tmp/openldap-syncprov-overlay.ldif
+  when:
+    - ldap_replication_enabled
+    - ldap_replication_role == 'provider'
+    - "'dn:' not in (ldap_syncprov_overlay_search.stdout | default(''))"
+  notify: Restart slapd
+
+- name: Remove syncprov overlay temp file
+  ansible.builtin.file:
+    path: /tmp/openldap-syncprov-overlay.ldif
+    state: absent
+  when:
+    - ldap_replication_enabled
+    - ldap_replication_role == 'provider'
+    - "'dn:' not in (ldap_syncprov_overlay_search.stdout | default(''))"
+
+- name: Generate hash for replication bind password
+  ansible.builtin.command: "slappasswd -s {{ ldap_replication_bind_password }}"
+  register: ldap_replication_bind_password_hash
+  changed_when: false
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+  when: ldap_replication_enabled and ldap_replication_role == 'provider'
+
+- name: Check if replication bind user exists
+  ansible.builtin.command: >-
+    ldapsearch -x -H ldap://127.0.0.1 -D "{{ ldap_admin_dn }}" -y /run/openldap-admin-password
+    -b "{{ ldap_replication_bind_dn }}" -s base dn
+  register: ldap_replication_bind_search
+  changed_when: false
+  failed_when: false
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+  when: ldap_replication_enabled and ldap_replication_role == 'provider'
+
+- name: Render replication bind user LDIF when missing
+  ansible.builtin.template:
+    src: replication-bind-user.ldif.j2
+    dest: /tmp/openldap-replication-bind-user.ldif
+    owner: root
+    group: root
+    mode: '0600'
+  when:
+    - ldap_replication_enabled
+    - ldap_replication_role == 'provider'
+    - ldap_replication_bind_search.rc != 0
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Create replication bind user when missing
+  ansible.builtin.command: >-
+    ldapadd -x -H ldap://127.0.0.1 -D "{{ ldap_admin_dn }}" -y /run/openldap-admin-password
+    -f /tmp/openldap-replication-bind-user.ldif
+  when:
+    - ldap_replication_enabled
+    - ldap_replication_role == 'provider'
+    - ldap_replication_bind_search.rc != 0
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Remove replication bind user temp file
+  ansible.builtin.file:
+    path: /tmp/openldap-replication-bind-user.ldif
+    state: absent
+  when:
+    - ldap_replication_enabled
+    - ldap_replication_role == 'provider'
+    - ldap_replication_bind_search.rc != 0
+
+- name: Render syncrepl config LDIF for consumer
+  ansible.builtin.template:
+    src: consumer-syncrepl.ldif.j2
+    dest: /tmp/openldap-consumer-syncrepl.ldif
+    owner: root
+    group: root
+    mode: '0600'
+  when: ldap_replication_enabled and ldap_replication_role == 'consumer'
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Apply syncrepl configuration on consumer
+  ansible.builtin.command: ldapmodify -Y EXTERNAL -H ldapi:/// -f /tmp/openldap-consumer-syncrepl.ldif
+  register: ldap_consumer_syncrepl_apply
+  changed_when: "'modifying entry' in ldap_consumer_syncrepl_apply.stdout or 'modifying entry' in ldap_consumer_syncrepl_apply.stderr"
+  failed_when: >-
+    ldap_consumer_syncrepl_apply.rc != 0 and not (
+      ldap_consumer_syncrepl_apply.rc in [80, 20] and (
+        'already exists' in (ldap_consumer_syncrepl_apply.stdout | default('') | lower) or
+        'already exists' in (ldap_consumer_syncrepl_apply.stderr | default('') | lower) or
+        'modifying entry' in (ldap_consumer_syncrepl_apply.stdout | default('')) or
+        'modifying entry' in (ldap_consumer_syncrepl_apply.stderr | default(''))
+      )
+    )
+  when: ldap_replication_enabled and ldap_replication_role == 'consumer'
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+  notify: Restart slapd
+
+- name: Render updateRef config LDIF for consumer
+  ansible.builtin.template:
+    src: consumer-updateref.ldif.j2
+    dest: /tmp/openldap-consumer-updateref.ldif
+    owner: root
+    group: root
+    mode: '0600'
+  when: ldap_replication_enabled and ldap_replication_role == 'consumer'
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Apply updateRef configuration on consumer
+  ansible.builtin.command: ldapmodify -Y EXTERNAL -H ldapi:/// -f /tmp/openldap-consumer-updateref.ldif
+  register: ldap_consumer_updateref_apply
+  changed_when: "'modifying entry' in ldap_consumer_updateref_apply.stdout or 'modifying entry' in ldap_consumer_updateref_apply.stderr"
+  failed_when: >-
+    ldap_consumer_updateref_apply.rc != 0 and not (
+      ldap_consumer_updateref_apply.rc in [80, 20] and (
+        'already exists' in (ldap_consumer_updateref_apply.stdout | default('') | lower) or
+        'already exists' in (ldap_consumer_updateref_apply.stderr | default('') | lower) or
+        'modifying entry' in (ldap_consumer_updateref_apply.stdout | default('')) or
+        'modifying entry' in (ldap_consumer_updateref_apply.stderr | default(''))
+      )
+    )
+  when: ldap_replication_enabled and ldap_replication_role == 'consumer'
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+  notify: Restart slapd
+
+- name: Show syncrepl apply result in debug mode
+  ansible.builtin.debug:
+    msg:
+      - "syncrepl rc={{ ldap_consumer_syncrepl_apply.rc | default('n/a') }}"
+      - "syncrepl stdout={{ ldap_consumer_syncrepl_apply.stdout | default('') }}"
+      - "syncrepl stderr={{ ldap_consumer_syncrepl_apply.stderr | default('') }}"
+  when:
+    - ldap_replication_enabled
+    - ldap_replication_role == 'consumer'
+    - ldap_debug | default(false) | bool
+
+- name: Remove syncrepl temp file
+  ansible.builtin.file:
+    path: /tmp/openldap-consumer-syncrepl.ldif
+    state: absent
+  when: ldap_replication_enabled and ldap_replication_role == 'consumer'
+
+- name: Remove updateRef temp file
+  ansible.builtin.file:
+    path: /tmp/openldap-consumer-updateref.ldif
+    state: absent
+  when: ldap_replication_enabled and ldap_replication_role == 'consumer'
+
+- name: Remove temporary LDAP admin password file
+  ansible.builtin.file:
+    path: /run/openldap-admin-password
+    state: absent
+  no_log: "{{ not (ldap_debug | default(false) | bool) }}"
+
+- name: Deploy backup script
+  ansible.builtin.template:
+    src: openldap-backup.sh.j2
+    dest: /usr/local/sbin/openldap-backup.sh
+    owner: root
+    group: root
+    mode: '0750'
+  when: ldap_backup_enabled and ldap_replication_role != 'consumer'
+
+- name: Ensure backup directory exists
+  ansible.builtin.file:
+    path: "{{ ldap_backup_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0750'
+  when: ldap_backup_enabled and ldap_replication_role != 'consumer'
+
+- name: Configure daily backup cron
+  ansible.builtin.cron:
+    name: openldap-backup
+    minute: "{{ ldap_backup_cron_minute }}"
+    hour: "{{ ldap_backup_cron_hour }}"
+    user: root
+    job: /usr/local/sbin/openldap-backup.sh
+  when: ldap_backup_enabled and ldap_replication_role != 'consumer'
+
+- name: Include logging and logrotate tasks
+  ansible.builtin.include_tasks: logging.yml
+  when: ldap_logrotate_enabled | default(true)
+
+- name: Include OS operational tooling tasks
+  ansible.builtin.include_tasks: ops-tools.yml
+  when: ldap_ops_tools_enabled | default(true)

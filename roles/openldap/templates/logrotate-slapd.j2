@@ -1,0 +1,22 @@
+{{ ldap_log_file }} {
+    {{ ldap_logrotate_frequency }}
+    rotate {{ ldap_logrotate_rotate }}
+{% if ldap_logrotate_missingok | bool %}
+    missingok
+{% endif %}
+{% if ldap_logrotate_notifempty | bool %}
+    notifempty
+{% endif %}
+{% if ldap_logrotate_compress | bool %}
+    compress
+{% endif %}
+{% if ldap_logrotate_delaycompress | bool %}
+    delaycompress
+{% endif %}
+    copytruncate
+    su root adm
+    create {{ ldap_log_file_mode }} {{ ldap_log_file_owner }} {{ ldap_log_file_group }}
+    postrotate
+        systemctl kill -s HUP rsyslog.service >/dev/null 2>&1 || true
+    endscript
+}

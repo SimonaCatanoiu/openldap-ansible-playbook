@@ -1,0 +1,8 @@
+---
+- name: Provision OpenLDAP production stack
+  hosts: ldap_servers
+  become: true
+  roles:
+    - role: openldap
+    - role: ldap_webui
+      when: ldap_webui_enabled | default(true)
